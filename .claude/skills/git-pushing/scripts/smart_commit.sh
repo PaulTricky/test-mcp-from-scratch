@@ -74,33 +74,81 @@ determine_scope() {
     fi
 }
 
+# Fallback: build a message from file-name heuristics
+heuristic_commit_msg() {
+    local commit_type scope num_files description
+    commit_type=$(determine_commit_type "$STAGED_FILES")
+    scope=$(determine_scope "$STAGED_FILES")
+    num_files=$(echo "$STAGED_FILES" | wc -l | xargs)
+
+    if [ "$commit_type" = "docs" ]; then
+        description="update documentation"
+    elif [ "$commit_type" = "test" ]; then
+        description="update tests"
+    elif [ "$commit_type" = "chore" ]; then
+        description="update dependencies"
+    else
+        description="update $num_files file(s)"
+    fi
+
+    if [ -n "$scope" ]; then
+        echo "${commit_type}(${scope}): ${description}"
+    else
+        echo "${commit_type}: ${description}"
+    fi
+}
+
+# Ask the Claude Code CLI to write a conventional commit message from the staged diff.
+# Model can be overridden with CLAUDE_COMMIT_MODEL (default: haiku).
+# Diff is capped (CLAUDE_COMMIT_MAX_DIFF bytes, default 60000) to keep the prompt small.
+claude_commit_msg() {
+    command -v claude >/dev/null 2>&1 || return 1
+
+    local model="${CLAUDE_COMMIT_MODEL:-haiku}"
+    local max_diff="${CLAUDE_COMMIT_MAX_DIFF:-60000}"
+    local prompt="Write a git commit message for the staged changes below.
+Rules:
+- Conventional Commits: type(scope): subject  (types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert)
+- Subject in imperative mood, lowercase, no trailing period, max 72 characters
+- If the change needs explaining, add a blank line and a short body (wrap at 72 chars); otherwise subject only
+- Output ONLY the commit message: no code fences, quotes, preamble or footer"
+
+    local msg
+    msg=$(
+        {
+            echo "## Branch: $CURRENT_BRANCH"
+            echo "## Files (status):"
+            git diff --cached --name-status
+            echo
+            echo "## Stat:"
+            git diff --cached --stat
+            echo
+            echo "## Diff (may be truncated):"
+            git diff --cached | head -c "$max_diff"
+        } | claude -p "$prompt" \
+            --model "$model" \
+            --tools "" \
+            --no-session-persistence \
+            --output-format text 2>/dev/null
+    ) || return 1
+
+    # Strip stray code fences and leading/trailing blank lines
+    msg=$(printf '%s\n' "$msg" | sed '/^```/d' | sed -e '/./,$!d' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+    [ -n "$msg" ] || return 1
+    printf '%s' "$msg"
+}
+
 # Generate commit message if not provided
 if [ -z "$1" ]; then
-    COMMIT_TYPE=$(determine_commit_type "$STAGED_FILES")
-    SCOPE=$(determine_scope "$STAGED_FILES")
-
-    # Count files changed
-    NUM_FILES=$(echo "$STAGED_FILES" | wc -l | xargs)
-
-    # Generate description based on changes
-    if [ "$COMMIT_TYPE" = "docs" ]; then
-        DESCRIPTION="update documentation"
-    elif [ "$COMMIT_TYPE" = "test" ]; then
-        DESCRIPTION="update tests"
-    elif [ "$COMMIT_TYPE" = "chore" ]; then
-        DESCRIPTION="update dependencies"
+    info "Asking Claude Code to write the commit message..."
+    if COMMIT_MSG=$(claude_commit_msg); then
+        info "Claude generated commit message:"
+        echo "$COMMIT_MSG" | sed 's/^/    /'
     else
-        DESCRIPTION="update $NUM_FILES file(s)"
+        warn "Claude CLI unavailable or failed; using heuristic message"
+        COMMIT_MSG=$(heuristic_commit_msg)
+        info "Generated commit message: $COMMIT_MSG"
     fi
-
-    # Build commit message
-    if [ -n "$SCOPE" ]; then
-        COMMIT_MSG="${COMMIT_TYPE}(${SCOPE}): ${DESCRIPTION}"
-    else
-        COMMIT_MSG="${COMMIT_TYPE}: ${DESCRIPTION}"
-    fi
-
-    info "Generated commit message: $COMMIT_MSG"
 else
     COMMIT_MSG="$1"
     info "Using provided message: $COMMIT_MSG"
